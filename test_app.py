@@ -4,46 +4,93 @@ import unittest
 from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
+SOURCE = "Нужно 5 карточек и 2 адаптации"
+
 class AppTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
-        self.env=patch.dict(os.environ,{"PF_DB":os.path.join(self.temp.name,"ui.db")})
+        self.env=patch.dict(os.environ,{"PF_MODE":"fake","PF_DB":os.path.join(self.temp.name,"ui.db")})
         self.env.start()
         self.app=AppTest.from_file("app.py",default_timeout=15).run()
     def tearDown(self):
-        self.env.stop();self.temp.cleanup()
+        self.env.stop()
+        self.temp.cleanup()
     def button(self,label):
         return next(b for b in self.app.button if b.label==label)
+    def role(self,value):
+        next(r for r in self.app.radio if r.label=="Роль в демо").set_value(value).run()
+    def parse(self):
+        next(t for t in self.app.text_area if t.label=="Заявка").set_value(SOURCE).run()
+        self.button("Разобрать заявку").click().run()
+    def has_amount(self,amount):
+        return any(amount in m.value for m in self.app.markdown)
+    def approve(self,n):
+        self.role("Продавец в демо")
+        self.button("Утвердить v"+str(n)).click().run()
+        self.role("Клиент")
     def test_entry_to_brief(self):
         a=self.app
         self.assertEqual(len(a.exception),0)
-        self.button("Разобрать пример").click().run()
-        next(r for r in a.radio if r.label=="Уточните объём").set_value("Всего").run()
         with patch("domain.Store.touch"):
-            self.button("Сохранить новую версию сметы").click().run()
-            self.assertEqual(a.metric[0].value,"8 100 ₽")
-            a.radio[0].set_value("Демонстрационный продавец").run()
-            self.button("Утвердить текущую версию").click().run()
-            a.radio[0].set_value("Покупатель").run()
-            a.checkbox[0].check().run()
-            self.button("Начать симуляцию оплаты").click().run()
-            self.assertFalse(any(b.label=="Начать симуляцию оплаты" for b in a.button))
-            a.radio[0].set_value("Демонстрационный продавец").run()
-            next(s for s in a.selectbox if s.label.startswith("СИМУЛЯТОР")).set_value("succeeded").run()
-            self.button("Применить тестовый результат").click().run()
+            self.parse()
+            self.button("Всего").click().run()
+            self.button("Сохранить смету").click().run()
+            self.assertTrue(self.has_amount("8 100,00 ₽"))
+            self.approve(1)
+            self.button("К оплате · 8 100,00 ₽").click().run()
+            self.assertFalse(any(b.label.startswith("К оплате") for b in a.button))
+            self.button("Имитировать оплату").click().run()
+            self.assertFalse(any("Бриф •" in t.value for t in a.text))
+            self.button("Проверить статус").click().run()
         self.assertEqual(len(a.exception),0)
-        self.assertTrue(any("В работе" in x.value for x in a.success))
-        self.assertTrue(any("Бриф" in x.value for x in a.text))
+        self.assertTrue(any("Оплата подтверждена" in s.value for s in a.success))
+        self.assertEqual(sum("Бриф •" in t.value for t in a.text),1)
     def test_no_quote_until_clarification(self):
-        self.button("Разобрать пример").click().run()
-        self.assertFalse(any(b.label=="Сохранить новую версию сметы" for b in self.app.button))
-        self.assertEqual(len(self.app.metric),0)
+        self.parse()
+        self.assertFalse(any(b.label=="Сохранить смету" for b in self.app.button))
+        self.assertTrue(any(b.label=="Всего" for b in self.app.button))
+        self.assertTrue(any(b.label=="На каждую" for b in self.app.button))
+        self.assertFalse(any('class="pf-quote-head"' in m.value for m in self.app.markdown))
     def test_profiles_do_not_share_order(self):
         with patch("domain.Store.touch"):
-            self.button("Сохранить ручной состав").click().run()
+            self.parse()
+            self.button("Всего").click().run()
+            self.button("Сохранить смету").click().run()
         self.app.selectbox[0].set_value("agency").run()
-        self.assertEqual(len(self.app.metric),0)
+        self.assertFalse(any('class="pf-quote-head"' in m.value for m in self.app.markdown))
         self.assertEqual(len(self.app.exception),0)
+    def test_theme_preserves_clarification_and_quote(self):
+        a=self.app
+        self.parse()
+        next(r for r in a.radio if r.label=="Тема").set_value("Тёмная").run()
+        self.assertTrue(any(b.label=="Всего" for b in a.button))
+        self.assertFalse(any(b.label=="Сохранить смету" for b in a.button))
+        self.button("Всего").click().run()
+        with patch("domain.Store.touch"):
+            self.button("Сохранить смету").click().run()
+        next(r for r in a.radio if r.label=="Тема").set_value("Светлая").run()
+        self.assertTrue(self.has_amount("8 100,00 ₽"))
+        self.assertIn("light",str(a.query_params["theme"]))
+        self.assertTrue(any("Из сообщения клиента в смету" in m.value for m in a.markdown))
+        self.assertEqual(len(a.exception),0)
+    def test_late_payment_after_approved_revision(self):
+        a=self.app
+        with patch("domain.Store.touch"):
+            self.parse()
+            self.button("Всего").click().run()
+            self.button("Сохранить смету").click().run()
+            self.approve(1)
+            self.button("К оплате · 8 100,00 ₽").click().run()
+            next(n for n in a.number_input if (n.key or "").startswith("edit_adapt_")).set_value(0).run()
+            self.button("Сохранить правку").click().run()
+            self.assertTrue(self.has_amount("7 500,00 ₽"))
+            self.approve(2)
+            self.button("Имитировать оплату").click().run()
+            self.button("Проверить статус").click().run()
+        self.assertEqual(len(a.exception),0)
+        self.assertTrue(any("Нужна сверка" in e.value for e in a.error))
+        self.assertFalse(any("Бриф •" in t.value for t in a.text))
+        self.assertFalse(any(b.label.startswith("К оплате") for b in a.button))
 
 if __name__=="__main__":
     unittest.main()

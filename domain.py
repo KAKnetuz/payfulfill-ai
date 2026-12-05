@@ -178,3 +178,10 @@ class Store:
                     c.execute("INSERT OR IGNORE INTO briefs VALUES(?,?,?)",(oid,a["n"],body))
             c.execute("INSERT INTO events(status,at) VALUES(?,?)",(state,time.time()))
             return state
+
+    def list_ids(self,owner,profile):
+        if profile not in PRICES:
+            raise RuleError("Неизвестный прайс.")
+        with self.tx() as c:
+            self._session(c,owner)
+            return [r[0] for r in c.execute("SELECT id FROM orders WHERE owner=? AND profile=? ORDER BY rowid DESC",(owner,profile))]

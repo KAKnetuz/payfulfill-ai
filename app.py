@@ -1,174 +1,304 @@
+import json
 import os
-import time
 import uuid
 from pathlib import Path
 import streamlit as st
-from domain import Store, RuleError, PRICES
+from domain import Store, RuleError, PRICES, price
 from extraction import extract, resolve
-from payments import fake_fact, ContestMCP
-import json
-from urllib.parse import urlparse
+from payments import ContestMCP, fake_fact, get_confirmation_url, is_allowed_checkout_url
+from ui import apply_theme, brand, intro, money, summary, quote_heading, services
 
-st.set_page_config(page_title="PayFulfill AI",page_icon="◩",layout="centered")
-st.markdown("""<style>
-.block-container{max-width:1040px;padding-top:2rem}
-h1{font-size:2rem!important} h2{font-size:1.35rem!important}
-button{min-height:44px!important} textarea{font-size:16px!important}
-.stMarkdown p{overflow-wrap:anywhere}
-</style>""",unsafe_allow_html=True)
-st.title("PF · PayFulfill AI")
-st.caption("Из заявки — в согласованную смету и бриф после оплаты")
-local_live=os.environ.get("PF_MODE")=="contest_local"
-if local_live and (st.get_option("server.address")!="127.0.0.1" or os.environ.get("PF_CONTEST_OPT_IN")!="1"):
+st.set_page_config(page_title="PayFulfill AI", page_icon="◩", layout="centered")
+local_live = os.environ.get("PF_MODE") == "contest_local"
+if local_live and (st.get_option("server.address") != "127.0.0.1" or os.environ.get("PF_CONTEST_OPT_IN") != "1"):
     st.error("Конкурсный live разрешён только на 127.0.0.1 с явным локальным opt-in.")
     st.stop()
-def local_mcp():
-    binding=json.loads(Path(__file__).with_name(".secrets").joinpath("contest-binding.json").read_text(encoding="utf-8-sig"))
-    return ContestMCP(os.environ.get("PF_CONTEST_MCP_TOKEN",""),binding,opt_in=os.environ.get("PF_CONTEST_OPT_IN")=="1")
-if local_live:
-    st.warning("ЛОКАЛЬНЫЙ КОНКУРСНЫЙ TEST · YandexGPT + официальный MCP. Только синтетическая заявка; не вводите реальные реквизиты.")
-else:
-    st.warning("СИМУЛЯЦИЯ · синтетический сеанс · модель и оплата заменены явными тестовыми примерами. Реальные деньги не списываются.")
-db_path=os.environ.get("PF_DB",str(Path(__file__).with_name("contest.db" if local_live else "demo.db")))
-store=Store(db_path)
+
+store = Store(os.environ.get("PF_DB", str(Path(__file__).with_name("contest.db" if local_live else "demo.db"))))
 if "owner" not in st.session_state:
     store.cleanup()
-    st.session_state.owner=store.session()
-    st.session_state.started=time.time()
-owner=st.session_state.owner
-profile=st.selectbox("Прайс-профиль",list(PRICES),format_func=lambda x:PRICES[x]["title"])
-st.caption("Два прайса одного демо. Это не два магазина ЮKassa. Данные профилей разделены.")
-role=st.radio("Роль в своём демонстрационном сеансе",["Покупатель","Демонстрационный продавец"],horizontal=True)
-state_key="order_"+profile
-oid=st.session_state.get(state_key)
-with st.expander("Настройки и ограничения"):
-    st.write("Тема: меню Streamlit → Settings → Theme. Светлая и тёмная темы поддерживаются стандартными контролами.")
-    st.write("Сеанс 24 часа, до 10 заказов, до 3 попыток на заказ и 60 действий. Только синтетические данные, до 2000 символов. Ссылок на реальные оплаты нет.")
-    st.info("Live доступен только отдельным локальным запуском с opt-in и привязанным конкурсным доступом. Общий MCP без проверяемой тестовости заблокирован. В симуляторе сеть не вызывается.")
-try:
-    if role=="Покупатель":
-        example=st.selectbox("Пример",["Нужно 5 карточек и 2 адаптации","3 макета, 2 ресайза на каждый","3 макета, 2 ресайза","Нужен логотип"])
-        text=st.text_area("Исходная заявка",value=example,max_chars=2000,key="text_"+example)
-        if st.button("Разобрать пример",type="primary"):
+    st.session_state.owner = store.session()
+owner = st.session_state.owner
+
+def local_mcp():
+    binding = json.loads(Path(__file__).with_name(".secrets").joinpath("contest-binding.json").read_text(encoding="utf-8-sig"))
+    return ContestMCP(os.environ.get("PF_CONTEST_MCP_TOKEN",""), binding, opt_in=os.environ.get("PF_CONTEST_OPT_IN")=="1")
+
+def remember_message(profile, key):
+    st.session_state["source_shadow_"+profile] = st.session_state.get(key,"")
+
+def set_example(profile, source):
+    st.session_state["message_"+profile] = source
+    st.session_state["source_shadow_"+profile] = source
+    st.session_state.pop("draft_"+profile,None)
+
+theme = apply_theme()
+brand(local_live, theme)
+with st.container(key="pf_controls"):
+    role = st.radio("Роль в демо", ["Клиент","Продавец в демо"], horizontal=True, key="role_choice")
+    pending_edit = st.session_state.pop("open_edit", None)
+    if pending_edit:
+        p, oid, source = pending_edit
+        st.session_state["edit_target_"+p] = oid
+        st.session_state["message_"+p] = source
+        st.session_state["source_shadow_"+p] = source
+        st.session_state["manual_source_"+p] = source
+        st.session_state.pop("draft_"+p,None)
+        st.session_state["entry_choice"] = "Заявка с разбором"
+    if role == "Клиент":
+        if "entry_choice" not in st.session_state:
+            st.session_state.entry_choice = st.session_state.get("entry_shadow","Заявка с разбором")
+        with st.container(key="pf_entry_mode"):
+            entry_mode = st.radio("Как составить смету", ["Заявка с разбором","Ручная форма"], horizontal=True, key="entry_choice")
+        st.session_state.entry_shadow = entry_mode
+    else:
+        entry_mode = "Заявка с разбором"
+    with st.expander("Настройки"):
+        profile = st.selectbox("Прайс-профиль", list(PRICES), format_func=lambda key:PRICES[key]["title"])
+        st.radio("Тема", ["Светлая","Тёмная"], horizontal=True, key="ui_theme")
+if local_live:
+    st.info("Конкурсный TEST: YandexGPT и официальный MCP ЮKassa. Только синтетические данные. Сметы видны только в этом сеансе.")
+else:
+    st.info("Открытое демо: локальный разбор, симуляция платежей. Используйте вымышленные данные. Сметы видны только в этом сеансе.")
+intro(role, entry_mode)
+
+def save_draft(source, cards, adaptations):
+    store.touch(owner)
+    target = st.session_state.get("edit_target_"+profile)
+    oid = store.save(owner,profile,source,cards,adaptations,target)
+    st.session_state["last_saved_"+profile] = oid
+    st.session_state["clear_editor_"+profile] = True
+    st.session_state.pop("draft_"+profile,None)
+    st.session_state.pop("edit_target_"+profile,None)
+    st.session_state["saved_notice_"+profile] = True
+    st.rerun()
+
+def editor():
+    message_key = "message_"+profile
+    if st.session_state.pop("clear_editor_"+profile,False):
+        st.session_state[message_key] = ""
+        st.session_state["source_shadow_"+profile] = ""
+        st.session_state["manual_source_"+profile] = ""
+        st.session_state["manual_cards_"+profile] = None
+        st.session_state["manual_adapt_"+profile] = 0
+    if message_key not in st.session_state:
+        st.session_state[message_key] = st.session_state.get("source_shadow_"+profile,"")
+    if entry_mode == "Ручная форма":
+        with st.container(border=False,key="pf_manual"):
+            st.caption("Введите числа вручную. Прайс и расчёт такие же, как при разборе текста.")
+            manual_key = "manual_source_"+profile
+            if manual_key not in st.session_state:
+                st.session_state[manual_key] = st.session_state.get("source_shadow_"+profile,"")
+            source = st.text_area("Исходное сообщение клиента",max_chars=2000,height=68,key=manual_key)
+            st.caption("Добавьте исходное сообщение: продавец сверяет по нему состав.")
+            cards = st.number_input("Карточки",min_value=1,max_value=100,value=None,step=1,key="manual_cards_"+profile)
+            st.caption("Укажите количество карточек, от 1 до 100.")
+            adaptations = st.number_input("Адаптации",0,1000,0,step=1,key="manual_adapt_"+profile)
+            scope = st.radio("Как считать адаптации",["Всего","На каждую карточку"],horizontal=True,key="manual_scope_"+profile)
+            if st.button("Сохранить смету из формы",type="primary",disabled=not source.strip() or cards is None):
+                total_adaptations = int(adaptations)*(int(cards) if scope=="На каждую карточку" else 1)
+                save_draft(source,int(cards),total_adaptations)
+        return
+    with st.container(border=False,key="pf_entry"):
+        if st.session_state.get("saved_notice_"+profile):
+            st.success("Смета сохранена. Следующий шаг: её утверждает продавец.")
+        source = st.text_area("Заявка",placeholder="Например: 3 карточки и 2 адаптации",max_chars=2000,height=68,key=message_key,on_change=remember_message,args=(profile,message_key))
+        if st.button("Разобрать заявку",type="primary"):
             store.touch(owner)
-            st.session_state["draft_"+profile]=(text,extract(text,"live" if local_live else "fake"))
-        draft=st.session_state.get("draft_"+profile)
-        if draft:
-            source,result=draft
-            st.write("Исходный текст:",source)
-            if result["status"]=="manual":
-                st.info(result.get("reason","Нужен менеджер: состав вне прайса либо не подтверждён. Для известных позиций доступна ручная форма."))
-            else:
-                for e in result["evidence"]:
-                    st.caption("Опора: «"+e["quote"]+"»")
-                scope=result["scope"]
-                if result["status"]=="clarify":
-                    st.info("Адаптации нужны всего или на каждую карточку?")
-                    answer=st.radio("Уточните объём",["Выберите","Всего","На каждую карточку"],key="scope_"+profile)
-                    scope={"Всего":"total","На каждую карточку":"each"}.get(answer)
-                if scope:
-                    card,adaptation=resolve(result,scope)
-                    st.write(f"Карточки: {card} · адаптации: {adaptation}")
-                    if st.button("Сохранить новую версию сметы"):
-                        store.touch(owner)
-                        st.session_state[state_key]=store.save(owner,profile,source,card,adaptation,oid)
-                        st.session_state.pop("draft_"+profile,None)
-                        st.rerun()
-        with st.expander("Ручная форма по тому же прайсу"):
-            st.caption("Количество адаптаций — итоговое. Услуги вне прайса передайте менеджеру.")
-            cards=st.number_input("Карточки",1,100,5,step=1)
-            adaptations=st.number_input("Адаптации всего",0,1000,0,step=1)
-            if st.button("Сохранить ручной состав"):
-                store.touch(owner)
-                st.session_state[state_key]=store.save(owner,profile,text,int(cards),int(adaptations),oid)
+            result = extract(source,"live" if local_live else "fake")
+            st.session_state["draft_"+profile] = dict(source=source,result=result,scope=None)
+            st.session_state.pop("saved_notice_"+profile,None)
+        draft = st.session_state.get("draft_"+profile)
+        if source or draft:
+            if st.button("Очистить черновик"):
+                st.session_state.pop("draft_"+profile,None)
+                st.session_state.pop("edit_target_"+profile,None)
+                st.session_state["clear_editor_"+profile] = True
+                st.session_state.pop("saved_notice_"+profile,None)
                 st.rerun()
-    if oid:
-        view=store.view(owner,profile,oid)
-        v=view["versions"][-1]
-        st.subheader(f"Смета · версия {v['n']}")
-        st.write(f"Карточки {v['card']} · адаптации {v['adaptation']}")
-        st.metric("Стоимость",f"{v['total']//100:,} ₽".replace(","," "))
-        st.write("Исходная заявка:",view["source"])
+        with st.expander("Примеры заявок"):
+            st.button("5 карточек и 2 адаптации",on_click=set_example,args=(profile,"Нужно 5 карточек и 2 адаптации"))
+            st.button("3 макета, 2 ресайза на каждый",on_click=set_example,args=(profile,"3 макета, 2 ресайза на каждый"))
+            st.button("Нужен логотип",on_click=set_example,args=(profile,"Нужен логотип"))
+        if draft:
+            result = draft["result"]
+            if result["status"] == "manual":
+                st.info(result.get("reason","Нужен ручной разбор. Для известных позиций переключитесь на ручную форму."))
+            else:
+                scope = draft.get("scope") or result["scope"]
+                if result["status"]=="clarify" and not draft.get("scope"):
+                    st.info("Адаптации указаны всего или на каждую карточку?")
+                    left,right=st.columns(2)
+                    with left:
+                        if st.button("Всего"):
+                            draft["scope"]="total"
+                            st.rerun()
+                    with right:
+                        if st.button("На каждую"):
+                            draft["scope"]="each"
+                            st.rerun()
+                else:
+                    cards,adaptations=resolve(result,scope)
+                    st.header("Проверьте состав")
+                    with st.expander("Исходное сообщение"):
+                        st.text(draft["source"])
+                    st.caption("Позиции перенесены из заявки. Проверьте объём перед отправкой на утверждение.")
+                    if result["status"]=="clarify":
+                        st.caption("Уточнение: всего." if scope=="total" else "Уточнение: на каждую карточку.")
+                    summary(profile,cards,adaptations,price(profile,cards,adaptations))
+                    st.caption("Позиции подтверждены цитатами модели. Сумма рассчитана по прайсу." if local_live else "Симуляция: локальный разбор без вызова модели. Сумма рассчитана по прайсу.")
+                    st.caption("Сохранение не создаёт платёж. Состав можно изменить до согласования.")
+                    if st.button("Сохранить смету",type="primary"):
+                        save_draft(draft["source"],cards,adaptations)
+    with st.expander("Услуги и цены"):
+        services(profile)
+
+def start_payment(view):
+    oid=view["id"];v=view["versions"][-1]
+    store.touch(owner)
+    # This explicit button action is the client's confirmation for this version.
+    if local_live:
+        mcp=local_mcp()
+        aid=store.reserve(owner,profile,oid,v["n"],True,"live")
+        try:
+            data=mcp.create(v["total"],f"PF:{oid}:v{v['n']}")
+            store.bind(owner,profile,oid,aid,data.get("id"))
+            fact=mcp.verified_fact(data)
+            state=store.reconcile(owner,profile,oid,aid,fact)
+            if state!="review":
+                st.session_state["confirmation_"+aid]=get_confirmation_url(data)
+        except RuleError:
+            st.error("Создание не подтверждено. Сохранённую попытку нужно сверить; повторное создание запрещено.")
+            st.stop()
+    else:
+        aid=store.reserve(owner,profile,oid,v["n"],True)
+        store.bind(owner,profile,oid,aid,str(uuid.uuid4()))
+        fresh=store.view(owner,profile,oid)
+        attempt=fresh["attempts"][-1]
+        store.reconcile(owner,profile,oid,aid,fake_fact(fresh,attempt,"pending"))
+    st.rerun()
+
+def check_payment(view,active):
+    oid=view["id"]
+    store.touch(owner)
+    if local_live:
+        if not active["external"]:
+            raise RuleError("Внешний ID неизвестен. Только ручная сверка, новая попытка запрещена.")
+        mcp=local_mcp()
+        data=mcp.read(active["external"])
+        try:
+            fact=mcp.verified_fact(data)
+        except RuleError:
+            store.reconcile(owner,profile,oid,active["id"],{})
+            raise
+        store.reconcile(owner,profile,oid,active["id"],fact)
+        st.session_state["confirmation_"+active["id"]]=get_confirmation_url(data)
+    else:
+        status=st.session_state.get("fake_outcome_"+active["id"],active["state"])
+        store.reconcile(owner,profile,oid,active["id"],fake_fact(view,active,status))
+    st.rerun()
+
+def render_order(view):
+    oid=view["id"];v=view["versions"][-1]
+    seller=role=="Продавец в демо"
+    active=next((a for a in reversed(view["attempts"]) if a["state"]!="canceled"),None)
+    with st.container(border=True,key="quote_"+oid):
+        quote_heading(view,seller)
+        if seller:
+            st.text(" · ".join(label+" × "+str(count)+" по "+money(PRICES[profile][code]) for label,count,code in (("Дизайн карточки",v["card"],"card"),("Адаптация карточки",v["adaptation"],"adaptation")) if count))
+        else:
+            summary(profile,v["card"],v["adaptation"],v["total"],include_total=False)
+        with st.expander("Исходный текст этой версии" if seller else "Реквизиты для сверки"):
+            st.text(view["source"])
+            st.caption(f"Версия v{v['n']} · валюта RUB")
         if len(view["versions"])>1:
             prev=view["versions"][-2]
-            st.caption(f"Предыдущая v{prev['n']}: {prev['card']} карточек, {prev['adaptation']} адаптаций, {prev['total']//100} ₽. Каждая версия требует нового утверждения.")
+            st.caption(f"Предыдущая v{prev['n']}: {prev['card']} карточек, {prev['adaptation']} адаптаций, {money(prev['total'])}. Новая версия требует утверждения.")
         if view["review"]:
-            st.error("Нужна ручная сверка. Бриф и новый платёж заблокированы; обратитесь к продавцу. Автоматического возврата нет.")
-        elif view["brief"]:
-            st.success("В работе · оплата актуальной версии подтверждена")
-            st.text(view["brief"])
-        else:
-            st.info("Утверждено продавцом" if view["approved"] else "На утверждении продавца")
-            if role=="Демонстрационный продавец" and not view["approved"]:
-                if st.button("Утвердить текущую версию",type="primary"):
+            st.error("Нужна сверка. Новый платёж заблокирован. Продавцу нужно вручную сверить заказ; автоматического возврата нет.")
+            return
+        if view["brief"]:
+            st.success("Оплата подтверждена. Бриф передан в работу.")
+            with st.expander("Посмотреть бриф"):
+                st.text(view["brief"])
+            return
+        if not view["approved"]:
+            st.info("На утверждение · проверьте состав и сумму этой версии." if seller else "Ожидает утверждения продавцом")
+            if seller:
+                if st.button(f"Утвердить v{v['n']}",type="primary",key="approve_"+oid):
                     store.touch(owner)
                     store.approve(owner,profile,oid,v["n"],"demo_seller")
                     st.rerun()
-            active=next((a for a in reversed(view["attempts"]) if a["state"]!="canceled"),None)
-            if role=="Покупатель" and view["approved"] and not active:
-                confirmed=st.checkbox("Подтверждаю переход к тестовой оплате этой версии")
-                if st.button("Создать тестовый платёж MCP" if local_live else "Начать симуляцию оплаты",disabled=not confirmed):
+            else:
+                st.caption("Продавец проверит состав. До утверждения можно внести правку; оплата ещё недоступна.")
+        elif not active:
+            st.success("Утверждена · оплата ещё не начата" if seller else "Утверждено продавцом")
+        if not seller:
+            with st.expander("Изменить отдельные позиции"):
+                cards=st.number_input("Карточки",1,100,v["card"],step=1,key="edit_cards_"+oid)
+                adaptations=st.number_input("Адаптации",0,1000,v["adaptation"],step=1,key="edit_adapt_"+oid)
+                if st.button("Сохранить правку",key="edit_save_"+oid):
                     store.touch(owner)
-                    if local_live:
-                        mcp=local_mcp()
-                        aid=store.reserve(owner,profile,oid,v["n"],confirmed,"live")
-                        try:
-                            data=mcp.create(v["total"],f"PF:{oid}:v{v['n']}")
-                            store.bind(owner,profile,oid,aid,data.get("id"))
-                            fact=mcp.verified_fact(data)
-                            state=store.reconcile(owner,profile,oid,aid,fact)
-                            if state!="review":
-                                st.session_state["confirmation_"+aid]=data.get("confirmation_url")
-                        except RuleError:
-                            st.error("Создание не подтверждено. Попытка сохранена как unknown; повтор запрещён. Нужна ручная сверка, в том числе требования к чеку. Настройки магазина не изменены.")
-                            st.stop()
-                    else:
-                        aid=store.reserve(owner,profile,oid,v["n"],confirmed)
-                        store.bind(owner,profile,oid,aid,str(uuid.uuid4()))
-                        fresh=store.view(owner,profile,oid)
-                        a=fresh["attempts"][-1]
-                        store.reconcile(owner,profile,oid,aid,fake_fact(fresh,a,"pending"))
+                    store.save(owner,profile,view["source"],int(cards),int(adaptations),oid)
                     st.rerun()
-            if active:
-                st.write("Статус оплаты:",active["state"],"· версия",active["n"])
-                st.caption("Повторная попытка запрещена до подтверждённой отмены. Правка состава создаст новую версию.")
-                if st.button("Проверить оплату"):
-                    store.touch(owner)
-                    if local_live:
-                        if not active["external"]:
-                            raise RuleError("Внешний ID неизвестен. Только ручная сверка, новая попытка запрещена.")
-                        mcp=local_mcp()
-                        data=mcp.read(active["external"])
-                        try:
-                            fact=mcp.verified_fact(data)
-                        except RuleError:
-                            store.reconcile(owner,profile,oid,active["id"],{})
-                            raise
-                        store.reconcile(owner,profile,oid,active["id"],fact)
-                        st.session_state["confirmation_"+active["id"]]=data.get("confirmation_url")
-                    else:
-                        store.reconcile(owner,profile,oid,active["id"],fake_fact(view,active,active["state"]))
+            if st.button("Ввести полный состав заново",key="requote_"+oid):
+                st.session_state.open_edit=(profile,oid,view["source"])
+                st.rerun()
+            if view["approved"] and not active:
+                st.caption("Тестовая оплата: деньги не спишутся.")
+                if st.button("К оплате · "+money(v["total"]),type="primary",key="pay_"+oid):
+                    start_payment(view)
+        if active:
+            if active["n"]!=v["n"]:
+                st.warning(f"Существующая оплата относится к v{active['n']}. Текущая смета — v{v['n']}. Не создавайте вторую попытку.")
+            if active["state"]=="unknown":
+                st.warning("Исход оплаты неизвестен. Бриф недоступен; новую попытку создавать нельзя.")
+            elif st.session_state.get("fake_outcome_"+active["id"])=="succeeded" and not local_live:
+                st.info("Проверьте статус, чтобы подтвердить оплату. Бриф пока недоступен.")
+            else:
+                st.info("Ожидает оплаты. Бриф пока недоступен.")
+            if not local_live and not seller:
+                st.caption("Симуляция: деньги не списываются.")
+                if st.button("Имитировать оплату",key="simulate_"+oid):
+                    st.session_state["fake_outcome_"+active["id"]]="succeeded"
                     st.rerun()
-                if local_live:
-                    link=st.session_state.get("confirmation_"+active["id"])
-                    if link and active["state"]=="pending":
-                        parsed=urlparse(link)
-                        if parsed.scheme=="https" and parsed.hostname=="yookassa.ru" and not parsed.username:
-                            st.link_button("Открыть тестовую платёжную форму",link)
-                            st.caption("Тестовую форму подтверждает человек. После возврата нажмите «Проверить оплату».")
-                        else:
-                            st.error("Адрес платёжной формы не прошёл проверку. Нужна ручная сверка.")
-                if role=="Демонстрационный продавец" and not local_live:
-                    outcome=st.selectbox("СИМУЛЯТОР результата (только свой сеанс)",["pending","succeeded","canceled","unknown"])
-                    if st.button("Применить тестовый результат"):
+            if st.button("Проверить статус",key="check_"+oid):
+                check_payment(view,active)
+            if local_live and active["state"]=="pending":
+                link=st.session_state.get("confirmation_"+active["id"])
+                if link and is_allowed_checkout_url(link,active["external"]):
+                    st.link_button("Открыть тестовую платёжную форму",link)
+                    st.caption("Тестовую форму подтверждает человек. После возврата нажмите «Проверить статус».")
+                elif link:
+                    st.error("Адрес платёжной формы не прошёл проверку. Нужна ручная сверка.")
+                else:
+                    st.error("MCP не вернул единственный поддерживаемый адрес оплаты. Нужна сверка существующей попытки; новую не создавайте.")
+            if not local_live and seller:
+                with st.expander("Управление симуляцией"):
+                    outcome=st.selectbox("СИМУЛЯТОР результата (только свой сеанс)",["pending","succeeded","canceled","unknown"],key="outcome_"+oid)
+                    if st.button("Применить тестовый результат",key="apply_"+oid):
                         store.touch(owner)
                         store.reconcile(owner,profile,oid,active["id"],fake_fact(view,active,outcome))
                         st.rerun()
-        if st.button("Другой синтетический заказ"):
-            st.session_state.pop(state_key,None)
-            st.session_state.pop("draft_"+profile,None)
-            st.rerun()
-except RuleError as e:
-    st.error(str(e))
+
+try:
+    if role=="Клиент":
+        editor()
+        st.header("Мои сметы")
+    else:
+        st.header("Рабочий экран продавца")
+        st.caption("Профиль "+PRICES[profile]["title"]+" · только сметы текущего синтетического сеанса.")
+        st.info("Можно утверждать только сметы этого гостевого сеанса.")
+    views=[store.view(owner,profile,oid) for oid in store.list_ids(owner,profile)]
+    if role=="Продавец в демо":
+        groups={"Все":views,"На утверждение":[v for v in views if not v["approved"] and not v["review"] and not v["brief"]],"Нужна сверка":[v for v in views if v["review"]],"В работе":[v for v in views if v["brief"]]}
+        queue=st.selectbox("Очередь продавца",list(groups),format_func=lambda key:key+" · "+str(len(groups[key])))
+        views=groups[queue]
+    if not views:
+        st.info("У этого профиля пока нет смет. Создайте первую по заявке выше." if role=="Клиент" else "В этой очереди пока нет смет.")
+    for view in views:
+        render_order(view)
+except RuleError as error:
+    st.error(str(error))
 except Exception:
     st.error("Операция не подтверждена. Сохранённые данные не потеряны. Проверьте текущий заказ перед повтором.")

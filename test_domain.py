@@ -102,6 +102,8 @@ class DomainTests(unittest.TestCase):
                 self.assertIsNone(self.view()["brief"])
     def test_isolation(self):
         other=self.store.session()
+        self.assertEqual(self.store.list_ids(other,"studio"),[])
+        self.assertEqual(self.store.list_ids(self.owner,"agency"),[])
         for owner,profile in ((other,"studio"),(self.owner,"agency")):
             with self.assertRaises(RuleError): self.store.view(owner,profile,self.oid)
             with self.assertRaises(RuleError): self.store.approve(owner,profile,self.oid,1,"demo_seller")

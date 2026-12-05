@@ -100,3 +100,51 @@ class ContestMCP(MCP):
         fact["test"]=True
         fact["test_evidence"]="fixed_contest_endpoint_and_bound_bot_token"
         return fact
+
+
+# Exact observed checkout route, documented in:
+# https://yookassa.ru/developers/using-api/response-handling/http-codes
+CHECKOUT_HOST = "yoomoney.ru"
+CHECKOUT_PATH = "/checkout/payments/v2/contract"
+
+def get_confirmation_url(data):
+    """Use the returned URL unchanged; accept flat MCP and nested redirect forms."""
+    if not isinstance(data, dict):
+        return None
+    values = []
+    flat = data.get("confirmation_url")
+    if flat is not None and flat != "":
+        values.append(flat)
+    nested = data.get("confirmation")
+    if nested is not None:
+        if not isinstance(nested, dict) or nested.get("type") not in (None, "redirect"):
+            return None
+        value = nested.get("confirmation_url")
+        if value is not None and value != "":
+            values.append(value)
+    if not values or any(not isinstance(value, str) or not value for value in values):
+        return None
+    if any(value != values[0] for value in values):
+        return None
+    return values[0]
+
+def is_allowed_checkout_url(value, payment_id):
+    """No userinfo, explicit ports, fragments, other hosts/routes or payment swap."""
+    from urllib.parse import urlsplit, parse_qs
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        return False
+    if not isinstance(payment_id, str) or not payment_id:
+        return False
+    if any(ord(char) <= 32 or ord(char) >= 127 for char in value) or "\\" in value or "#" in value:
+        return False
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "https" or parsed.netloc != CHECKOUT_HOST
+                or parsed.hostname != CHECKOUT_HOST or parsed.path != CHECKOUT_PATH
+                or parsed.username is not None or parsed.password is not None
+                or parsed.port is not None or parsed.fragment):
+            return False
+        query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    except (ValueError, TypeError):
+        return False
+    return set(query) == {"orderId"} and query["orderId"] == [payment_id]
