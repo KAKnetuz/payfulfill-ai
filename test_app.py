@@ -33,10 +33,21 @@ class AppTests(unittest.TestCase):
         app.query_params["demo"] = demo_values
         return app.run()
 
-    def test_demo_link_prefills_without_creating_quote(self):
+    def test_demo_link_uses_placeholder_and_explicit_example(self):
         app = self.demo_app(["1"])
         field = next(t for t in app.text_area if t.label == "Заявка")
+        self.assertEqual(field.value, "")
+        self.assertEqual(field.proto.placeholder, f"Например: {SOURCE}")
+        self.assertTrue(next(b for b in app.button if b.label == "Разобрать заявку").disabled)
+        next(r for r in app.radio if r.label == "Как составить смету").set_value("Ручная форма").run()
+        manual = next(t for t in app.text_area if t.label == "Исходное сообщение клиента")
+        self.assertEqual(manual.value, "")
+        self.assertEqual(manual.proto.placeholder, f"Например: {SOURCE}")
+        next(r for r in app.radio if r.label == "Как составить смету").set_value("Заявка с разбором").run()
+        next(b for b in app.button if b.label == "5 карточек и 2 адаптации").click().run()
+        field = next(t for t in app.text_area if t.label == "Заявка")
         self.assertEqual(field.value, SOURCE)
+        self.assertFalse(next(b for b in app.button if b.label == "Разобрать заявку").disabled)
         self.assertFalse(any(b.label.startswith("К оплате") for b in app.button))
         self.assertFalse(any(b.label == "Сохранить смету" for b in app.button))
         field.set_value("Нужны 3 карточки").run()
@@ -45,7 +56,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(next(t for t in app.text_area if t.label == "Заявка").value, "")
         new_session = self.demo_app(["1"])
         self.assertNotEqual(app.session_state["owner"], new_session.session_state["owner"])
-        self.assertEqual(next(t for t in new_session.text_area if t.label == "Заявка").value, SOURCE)
+        self.assertEqual(next(t for t in new_session.text_area if t.label == "Заявка").value, "")
 
     def test_regular_start_and_other_demo_values_leave_input_empty(self):
         for app in (self.app, self.demo_app(["not-a-preset"]), self.demo_app(["1", "1"])):

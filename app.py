@@ -21,10 +21,6 @@ store = Store(os.environ.get("PF_DB", str(Path(__file__).with_name("contest.db" 
 if "owner" not in st.session_state:
     store.cleanup()
     st.session_state.owner = store.session()
-    # demo-prefill: fill the first editor only in a new guest session.
-    # A URL can select the fixed example, never supply text or change payment mode.
-    if not local_live and st.query_params.get_all("demo") == ["1"]:
-        st.session_state.source_shadow_studio = DEMO_SAMPLE
 owner = st.session_state.owner
 
 def local_mcp():
@@ -108,7 +104,7 @@ def editor():
             st.caption("Введите числа вручную. Прайс и расчёт такие же, как при разборе текста.")
             manual_key = "manual_source_"+profile
             st.session_state[manual_key] = st.session_state.get("source_shadow_"+profile, "")
-            source = st.text_area("Исходное сообщение клиента",max_chars=2000,height=68,key=manual_key,on_change=remember_message,args=(profile,manual_key))
+            source = st.text_area("Исходное сообщение клиента",placeholder=f"Например: {DEMO_SAMPLE}",max_chars=2000,height=68,key=manual_key,on_change=remember_message,args=(profile,manual_key))
             st.caption("Добавьте исходное сообщение: продавец сверяет по нему состав.")
             partial = not local_live and known_off_catalog(source)
             if partial:
@@ -150,10 +146,10 @@ def editor():
         if st.session_state.get("saved_notice_"+profile):
             st.success("Смета сохранена. Следующий шаг: её утверждает продавец.")
         st.session_state[message_key] = st.session_state.get("source_shadow_"+profile, "")
-        source = st.text_area("Заявка",placeholder="Например: 3 карточки и 2 адаптации",max_chars=2000,height=68,key=message_key,on_change=remember_message,args=(profile,message_key))
+        source = st.text_area("Заявка",placeholder=f"Например: {DEMO_SAMPLE}",max_chars=2000,height=68,key=message_key,on_change=remember_message,args=(profile,message_key))
         if not local_live:
             st.caption("Офлайн-симуляция разбора: распознаёт только фиксированные примеры. Другие заявки по прайсу заполните в ручной форме.")
-        if st.button("Разобрать заявку",type="primary"):
+        if st.button("Разобрать заявку",type="primary",disabled=not source.strip()):
             store.touch(owner)
             result = extract(source,"live" if local_live else "fake")
             st.session_state["draft_"+profile] = dict(source=source,result=result,scope=None)
