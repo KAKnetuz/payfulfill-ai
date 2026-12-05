@@ -164,3 +164,59 @@ class ManualUXTests(unittest.TestCase):
         self.assertFalse(self.button("Сохранить смету из формы").disabled)
         self.assertFalse(any("Логотипа нет в прайсе" in w.value for w in self.app.warning))
         self.amount("6 000,00")
+
+    def test_changed_text_cannot_save_stale_preview(self):
+        from domain import Store
+        from extraction import extract
+        for switch_modes in (False, True):
+            with self.subTest(switch_modes=switch_modes):
+                self.app = AppTest.from_file("app.py", default_timeout=15).run()
+                original = "Нужно 5 карточек и 2 адаптации"
+                replacement = "Нужны 4 карточки и логотип"
+                self.app.text_area[0].set_value(original).run()
+                self.button("Разобрать заявку").click().run()
+                self.button("На каждую").click().run()
+                self.amount("10 500,00")
+                if switch_modes:
+                    self.radio("Как составить смету").set_value("Ручная форма").run()
+                self.app.text_area[0].set_value(replacement).run()
+                if switch_modes:
+                    self.radio("Как составить смету").set_value("Заявка с разбором").run()
+                self.assertEqual(self.app.text_area[0].value, replacement)
+                self.assertFalse(any(b.label == "Сохранить смету" for b in self.app.button))
+                self.assertFalse(any("10 500,00" in m.value for m in self.app.markdown))
+                self.assertNotIn("draft_studio", self.app.session_state)
+                self.assertFalse(self.app.exception)
+                store = Store(os.environ["PF_DB"])
+                self.assertEqual(store.list_ids(self.app.session_state["owner"], "studio"), [])
+                with patch("extraction.extract", wraps=extract) as extractor:
+                    self.button("Разобрать заявку").click().run()
+                extractor.assert_called_once_with(replacement, "fake")
+                self.assertTrue(any("Логотипа нет в прайсе" in w.value for w in self.app.warning))
+                self.assertFalse(any(b.label == "Сохранить смету" for b in self.app.button))
+
+    def test_assisted_expanded_quantity_limit_preserves_order_list(self):
+        from domain import Store
+        from extraction import validate
+        owner = self.app.session_state["owner"]
+        store = Store(os.environ["PF_DB"])
+        existing = store.save(owner, "studio", "5 карточек без адаптаций", 5, 0)
+        source = "100 карточек, 11 адаптаций на каждую"
+        result = validate(
+            {
+                "status": "draft", "card": 100, "adaptation": 11, "scope": "each",
+                "evidence": [
+                    {"code": "card", "quote": "100 карточек"},
+                    {"code": "adaptation", "quote": "11 адаптаций"},
+                ],
+            },
+            source,
+        )
+        self.app.text_area[0].set_value(source).run()
+        with patch("extraction.extract", return_value=result):
+            self.button("Разобрать заявку").click().run()
+        self.assertTrue(any("0–1000 адаптаций" in w.value for w in self.app.warning))
+        self.assertTrue(any(h.value == "Мои сметы" for h in self.app.header))
+        self.amount("7 500,00")
+        self.assertFalse(any(b.label == "Сохранить смету" for b in self.app.button))
+        self.assertEqual(store.list_ids(owner, "studio"), [existing])

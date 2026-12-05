@@ -148,3 +148,23 @@ def is_allowed_checkout_url(value, payment_id):
     except (ValueError, TypeError):
         return False
     return set(query) == {"orderId"} and query["orderId"] == [payment_id]
+
+
+def pending_checkout_url(data, payment_id, state, previous=None):
+    """Keep one validated URL only for the same, reconciled pending payment."""
+    if state != "pending" or not isinstance(data, dict) or data.get("id") != payment_id:
+        return None
+    if "confirmation_url" not in data and "confirmation" not in data:
+        return previous if is_allowed_checkout_url(previous, payment_id) else None
+
+    # An explicitly empty, malformed or conflicting confirmation is not omission.
+    if "confirmation_url" in data and not is_allowed_checkout_url(data["confirmation_url"], payment_id):
+        return None
+    if "confirmation" in data:
+        confirmation = data["confirmation"]
+        if not isinstance(confirmation, dict) or not is_allowed_checkout_url(
+            confirmation.get("confirmation_url"), payment_id
+        ):
+            return None
+    candidate = get_confirmation_url(data)
+    return candidate if is_allowed_checkout_url(candidate, payment_id) else None

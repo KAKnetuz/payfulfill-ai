@@ -23,13 +23,16 @@ NO_ADAPTATION = re.compile(
 
 def grounded_pairs(text, code):
     service = rf"\b{SERVICE_WORDS[code]}\b"
+    item_label = service
     if code == "adaptation":
-        service += rf"(?:{HSPACE}+(?:карточек|макетов)\b)?"
+        # A long label before a separator may name the adapted object.
+        # After a number the service itself is sufficient evidence.
+        item_label += rf"(?:{HSPACE}+(?:карточек|макетов)\b)?"
     patterns = (
         # «5 карточек», «2 шт. ресайзов»
         rf"{COUNT}{HSPACE}+(?:шт\.?{HSPACE}+)?{service}",
         # «Карточки: 5», «Адаптации — 2» at the start of an item.
-        rf"(?:^|[\n,;]){HSPACE}*(?P<pair>{service}{HSPACE}*[:—–-]{HSPACE}*{COUNT})",
+        rf"(?:^|[\n,;]){HSPACE}*(?P<pair>{item_label}{HSPACE}*[:—–-]{HSPACE}*{COUNT})",
     )
     pairs = []
     for pattern in patterns:

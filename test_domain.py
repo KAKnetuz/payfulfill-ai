@@ -133,6 +133,47 @@ class DomainTests(unittest.TestCase):
             self.assertIsNone(self.view()["brief"])
             with self.assertRaises(RuleError):
                 self.store.reserve(self.owner,"studio",self.oid,1,True)
+    def test_cleanup_retains_live_reconciliation_but_expires_ui(self):
+        pending = self.oid
+        unknown = self.store.save(self.owner, "studio", "Unknown", 2, 0)
+        review = self.store.save(self.owner, "studio", "Review", 2, 0)
+        settled = self.store.save(self.owner, "studio", "Settled", 2, 0)
+        guest = self.store.save(self.owner, "studio", "Guest", 2, 0)
+
+        def create_attempt(order, state, mode="live", obsolete=False):
+            self.store.approve(self.owner, "studio", order, 1, "demo_seller")
+            aid = self.store.reserve(self.owner, "studio", order, 1, True, mode)
+            if state == "unknown":
+                return None
+            external = str(uuid.uuid4())
+            self.store.bind(self.owner, "studio", order, aid, external)
+            if obsolete:
+                self.store.revise_quantities(self.owner, "studio", order, 3, 0)
+            total = self.store.view(self.owner, "studio", order)["versions"][0]["total"]
+            fact = dict(id=external, status=state, test=True, kopecks=total,
+                        currency="RUB", reference=f"PF:{order}:v1", mode=mode)
+            self.store.reconcile(self.owner, "studio", order, aid, fact)
+            return external
+
+        external = create_attempt(pending, "pending")
+        create_attempt(unknown, "unknown")
+        reviewed = create_attempt(review, "succeeded", obsolete=True)
+        create_attempt(settled, "succeeded")
+        create_attempt(guest, "pending", mode="fake")
+        with self.store.tx() as c:
+            c.execute("UPDATE sessions SET created=0 WHERE id=?", (self.owner,))
+        self.store.cleanup()
+        self.store.cleanup()
+        with self.store.tx() as c:
+            self.assertEqual({row[0] for row in c.execute("SELECT id FROM orders")},
+                             {pending, unknown, review})
+            rows = {r["order_id"]: (r["state"], r["external"]) for r in c.execute("SELECT * FROM attempts")}
+            self.assertEqual(rows, {pending: ("pending", external), unknown: ("unknown", None),
+                                    review: ("succeeded", reviewed)})
+            self.assertEqual(c.execute("SELECT count(*) FROM versions").fetchone()[0], 4)
+        with self.assertRaises(RuleError):
+            self.store.view(self.owner, "studio", pending)
+
     def test_cancel_then_new_attempt(self):
         aid=self.reserve()
         self.assertEqual(self.reconcile(aid,self.fact("canceled")),"canceled")

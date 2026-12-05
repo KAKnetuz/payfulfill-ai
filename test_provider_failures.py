@@ -140,6 +140,40 @@ class ProviderFailuresTests(unittest.TestCase):
                          ["initialize", "tools/list", "tools/call"])
         self.assertEqual(self.mcp.call_args.kwargs["json"]["params"]["name"], "create_payment")
 
+    def test_pending_checkout_preserves_link_only_for_omitted_confirmation(self):
+        app, oid = self.approved()
+        total = self.view(app, oid)["versions"][-1]["total"]
+        data = {
+            "id": "43728807-47c2-48bc-8239-60907412724e", "status": "pending", "test": True,
+            "amount": {"value": f"{total // 100}.{total % 100:02d}", "currency": "RUB"},
+            "description": f"PF:{oid}:v1",
+        }
+        link = "https://yoomoney.ru/checkout/payments/v2/contract?orderId=" + data["id"]
+        wrong = "https://yoomoney.ru/checkout/payments/v2/contract?orderId=other"
+        create = dict(data, confirmation_url=link)
+        def payment(data):
+            return response({"result": {"structuredContent": data}})
+        self.mcp.side_effect = [
+            response({"result": {}}), response({"result": {"tools": TOOLS}}), payment(create),
+            payment(data), payment(dict(data, confirmation_url=wrong)),
+            payment(create), payment(dict(data, status="succeeded", confirmation_url=link)),
+        ]
+        self.click(app, next(b.label for b in app.button if b.label.startswith("К оплате")))
+        attempt = self.view(app, oid)["attempts"][0]
+        self.assertEqual(app.session_state["confirmation_" + attempt["id"]], link)
+        self.assertEqual(app.get("link_button")[0].proto.url, link)
+        self.click(app, "Проверить статус")
+        self.assertEqual(app.get("link_button")[0].proto.url, link)
+        self.click(app, "Проверить статус")
+        self.assertFalse(app.get("link_button"))
+        self.assert_no_replay_or_brief(app, oid)
+        self.click(app, "Проверить статус")
+        self.assertEqual(app.get("link_button")[0].proto.url, link)
+        self.click(app, "Проверить статус")
+        self.assertFalse(app.get("link_button"))
+        self.assertIsNone(app.session_state["confirmation_" + attempt["id"]])
+        self.assertTrue(self.view(app, oid)["brief"])
+
     def test_mcp_read_timeout_then_success_recovers_without_duplicate_brief(self):
         app, oid = self.approved()
         before = self.view(app, oid)

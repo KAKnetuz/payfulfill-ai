@@ -6,7 +6,7 @@ from pathlib import Path
 import streamlit as st
 from domain import SOURCE_UNAVAILABLE, Store, RuleError, PRICES, price, unit_rates, version_rates
 from extraction import extract, resolve
-from payments import ContestMCP, fake_fact, get_confirmation_url, is_allowed_checkout_url
+from payments import ContestMCP, fake_fact, is_allowed_checkout_url, pending_checkout_url
 from ui import apply_theme, brand, intro, money, summary, quote_heading, services
 
 DEMO_SAMPLE = "Нужно 5 карточек и 2 адаптации"
@@ -159,6 +159,12 @@ def editor():
             st.session_state["draft_"+profile] = dict(source=source,result=result,scope=None)
             st.session_state.pop("saved_notice_"+profile,None)
         draft = st.session_state.get("draft_"+profile)
+        if draft and draft["source"] != source:
+            # Never display or save quantities parsed from a message no longer
+            # in the editor, including after a round trip through manual mode.
+            st.session_state.pop("draft_"+profile,None)
+            st.info("Текст изменился. Разберите заявку заново, чтобы обновить смету.")
+            draft = None
         if source or draft:
             if st.button("Очистить черновик"):
                 st.session_state.pop("draft_"+profile,None)
@@ -193,7 +199,12 @@ def editor():
                             draft["scope"]="each"
                             st.rerun()
                 else:
-                    cards,adaptations=resolve(result,scope)
+                    try:
+                        cards,adaptations=resolve(result,scope)
+                    except RuleError as error:
+                        st.warning(f"{error} Измените заявку или выберите «Ручная форма».")
+                        # The invalid preview must not hide already saved orders.
+                        return
                     st.header("Проверьте состав")
                     with st.expander("Исходное сообщение"):
                         st.text(draft["source"])
@@ -220,8 +231,7 @@ def start_payment(view):
             store.bind(owner,profile,oid,aid,data.get("id"))
             fact=mcp.verified_fact(data)
             state=store.reconcile(owner,profile,oid,aid,fact)
-            if state!="review":
-                st.session_state["confirmation_"+aid]=get_confirmation_url(data)
+            st.session_state["confirmation_"+aid]=pending_checkout_url(data, fact["id"], state)
         except RuleError:
             st.error("Создание не подтверждено. Сохранённую попытку нужно сверить; повторное создание запрещено.")
             st.stop()
@@ -244,10 +254,12 @@ def check_payment(view,active):
         try:
             fact=mcp.verified_fact(data)
         except RuleError:
+            st.session_state.pop("confirmation_"+active["id"],None)
             store.reconcile(owner,profile,oid,active["id"],{})
             raise
-        store.reconcile(owner,profile,oid,active["id"],fact)
-        st.session_state["confirmation_"+active["id"]]=get_confirmation_url(data)
+        state=store.reconcile(owner,profile,oid,active["id"],fact)
+        key="confirmation_"+active["id"]
+        st.session_state[key]=pending_checkout_url(data, active["external"], state, st.session_state.get(key))
     else:
         status=st.session_state.get("fake_outcome_"+active["id"],active["state"])
         store.reconcile(owner,profile,oid,active["id"],fake_fact(view,active,status))

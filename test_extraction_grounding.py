@@ -52,6 +52,12 @@ class GroundingTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(resolve(validate(response, text)), expected)
 
+    def test_count_first_adaptation_accepts_short_exact_quote(self):
+        text = "5 карточек и 2 адаптации карточек всего"
+        self.assertEqual(resolve(validate(proposal(5, 2, "5 карточек", "2 адаптации"), text)), (5, 2))
+        with self.assertRaises(RuleError):
+            validate(proposal(5, 5, "5 карточек", "5 карточек"), text)
+
     def test_unclear_scope_preserves_clarification(self):
         text = "Нужно 5 карточек и 2 адаптации"
         result = validate(proposal(5, 2, "5 карточек", "2 адаптации", "each"), text)

@@ -99,12 +99,24 @@ class Store:
         with self.tx() as c:
             expired=[r[0] for r in c.execute("SELECT id FROM sessions WHERE created<?",(time.time()-86400,))]
             for sid in expired:
-                ids=[r[0] for r in c.execute("SELECT id FROM orders WHERE owner=?",(sid,))]
+                # Expiring UI access must not erase the local trail needed to
+                # reconcile an unresolved payment in the contest test store.
+                ids = [r[0] for r in c.execute("""
+                    SELECT o.id FROM orders o
+                    WHERE o.owner=? AND NOT EXISTS (
+                        SELECT 1 FROM attempts a WHERE a.order_id=o.id
+                        AND a.mode='live'
+                        AND (a.state IN ('pending','unknown') OR o.review=1)
+                    )
+                """, (sid,))]
                 for oid in ids:
                     for table in ("briefs","attempts","approvals","versions"):
                         c.execute(f"DELETE FROM {table} WHERE order_id=?",(oid,))
                     c.execute("DELETE FROM orders WHERE id=?",(oid,))
-                c.execute("DELETE FROM sessions WHERE id=?",(sid,))
+                c.execute(
+                    "DELETE FROM sessions WHERE id=? AND NOT EXISTS (SELECT 1 FROM orders WHERE owner=?)",
+                    (sid,sid),
+                )
             c.execute("DELETE FROM events WHERE at<?",(time.time()-86400,))
     def _order(self,c,owner,profile,oid):
         self._session(c,owner)
