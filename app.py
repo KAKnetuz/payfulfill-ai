@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 import streamlit as st
@@ -33,10 +34,22 @@ def local_mcp():
 def remember_message(profile, key):
     st.session_state["source_shadow_"+profile] = st.session_state.get(key,"")
 
+def known_off_catalog(source):
+    # UI guidance for one confidently known off-catalog item; never infer counts.
+    logo = r"логотип(?:а|у|ом|е|ы|ов|ам|ами|ах)?"
+    # These explicit exclusions are not requests for a logo. Unknown wording is
+    # left to the existing manual flow; this UI hint does not alter live parsing.
+    source = re.sub(rf"\bбез\s+{logo}\b|\b{logo}\s+не\s+(?:нужен|нужны|требуется|требуются)\b|\bне\s+(?:нужен|нужны|требуется|требуются)\s+{logo}\b", "", source, flags=re.I)
+    return bool(re.search(rf"\b{logo}\b", source, re.I))
+
+def reset_manual_scope(profile):
+    st.session_state["manual_scope_"+profile] = None
+
 def set_example(profile, source):
     st.session_state["message_"+profile] = source
     st.session_state["source_shadow_"+profile] = source
     st.session_state.pop("draft_"+profile,None)
+    reset_manual_scope(profile)
 
 theme = apply_theme()
 brand(local_live, theme)
@@ -87,28 +100,59 @@ def editor():
         st.session_state["manual_source_"+profile] = ""
         st.session_state["manual_cards_"+profile] = None
         st.session_state["manual_adapt_"+profile] = 0
+        reset_manual_scope(profile)
     if message_key not in st.session_state:
         st.session_state[message_key] = st.session_state.get("source_shadow_"+profile,"")
     if entry_mode == "Ручная форма":
         with st.container(border=False,key="pf_manual"):
             st.caption("Введите числа вручную. Прайс и расчёт такие же, как при разборе текста.")
             manual_key = "manual_source_"+profile
-            if manual_key not in st.session_state:
-                st.session_state[manual_key] = st.session_state.get("source_shadow_"+profile,"")
-            source = st.text_area("Исходное сообщение клиента",max_chars=2000,height=68,key=manual_key)
+            st.session_state[manual_key] = st.session_state.get("source_shadow_"+profile, "")
+            source = st.text_area("Исходное сообщение клиента",max_chars=2000,height=68,key=manual_key,on_change=remember_message,args=(profile,manual_key))
             st.caption("Добавьте исходное сообщение: продавец сверяет по нему состав.")
-            cards = st.number_input("Карточки",min_value=1,max_value=100,value=None,step=1,key="manual_cards_"+profile)
+            partial = not local_live and known_off_catalog(source)
+            if partial:
+                st.warning("Логотипа нет в прайсе. Ниже возможен только неполный предварительный расчёт; сохранить эту заявку нельзя. Передайте весь заказ на ручное согласование или самостоятельно создайте отдельную заявку только на позиции из прайса, явно изменив исходное сообщение.")
+            card_key, adapt_key = "manual_cards_"+profile, "manual_adapt_"+profile
+            st.session_state.setdefault(card_key, None)
+            st.session_state.setdefault(adapt_key, 0)
+            cards = st.number_input("Карточки",min_value=1,max_value=100,value=None,step=1,key=card_key)
             st.caption("Укажите количество карточек, от 1 до 100.")
-            adaptations = st.number_input("Адаптации",0,1000,0,step=1,key="manual_adapt_"+profile)
-            scope = st.radio("Как считать адаптации",["Всего","На каждую карточку"],horizontal=True,key="manual_scope_"+profile)
-            if st.button("Сохранить смету из формы",type="primary",disabled=not source.strip() or cards is None):
+            adaptations = st.number_input("Адаптации",min_value=0,max_value=1000,value=None,step=1,key=adapt_key,on_change=reset_manual_scope,args=(profile,))
+            scope = None
+            if adaptations:
+                scope = st.radio("Как считать адаптации",["Всего","На каждую карточку"],index=None,horizontal=True,key="manual_scope_"+profile)
+                if scope is None:
+                    st.info("Выберите явно: адаптации всего или на каждую карточку.")
+            else:
+                reset_manual_scope(profile)
+            ready = cards is not None and adaptations is not None and (adaptations == 0 or scope is not None)
+            total_adaptations = None
+            if ready:
                 total_adaptations = int(adaptations)*(int(cards) if scope=="На каждую карточку" else 1)
+                if total_adaptations > 1000:
+                    st.warning("После пересчёта допустимо не более 1000 адаптаций. Уменьшите объём.")
+                    ready = False
+                else:
+                    st.subheader("Предварительный расчёт позиций из прайса" if partial else "Предварительный расчёт")
+                    st.caption(f"Итоговое число адаптаций: {total_adaptations}.")
+                    summary(unit_rates(profile),int(cards),total_adaptations,price(profile,int(cards),total_adaptations))
+                    st.caption("Этот частичный расчёт нельзя сохранить или оплатить." if partial else "Сохранение не создаёт платёж. Состав и сумму затем утверждает продавец.")
+            if st.button("Сохранить смету из формы",type="primary",disabled=partial or not source.strip() or not ready):
                 save_draft(source,int(cards),total_adaptations)
+            if st.button("Очистить черновик"):
+                st.session_state["clear_editor_"+profile] = True
+                st.session_state.pop("edit_target_"+profile,None)
+                st.session_state.pop("draft_"+profile,None)
+                st.rerun()
         return
     with st.container(border=False,key="pf_entry"):
         if st.session_state.get("saved_notice_"+profile):
             st.success("Смета сохранена. Следующий шаг: её утверждает продавец.")
+        st.session_state[message_key] = st.session_state.get("source_shadow_"+profile, "")
         source = st.text_area("Заявка",placeholder="Например: 3 карточки и 2 адаптации",max_chars=2000,height=68,key=message_key,on_change=remember_message,args=(profile,message_key))
+        if not local_live:
+            st.caption("Офлайн-симуляция разбора: распознаёт только фиксированные примеры. Другие заявки по прайсу заполните в ручной форме.")
         if st.button("Разобрать заявку",type="primary"):
             store.touch(owner)
             result = extract(source,"live" if local_live else "fake")
@@ -129,7 +173,12 @@ def editor():
         if draft:
             result = draft["result"]
             if result["status"] == "manual":
-                st.info(result.get("reason","Нужен ручной разбор. Для известных позиций переключитесь на ручную форму."))
+                if not local_live and known_off_catalog(draft["source"]):
+                    st.warning("Логотипа нет в прайсе. Передайте его на ручное согласование: полную смету этой заявки здесь составить нельзя. В ручной форме можно увидеть только предварительный расчёт позиций из прайса; сохранение смешанной заявки заблокировано.")
+                elif not local_live:
+                    st.info("Офлайн-симуляция не распознала эту формулировку. Это ограничение набора примеров, а не вывод о наличии услуг в прайсе. Для известных позиций выберите «Ручная форма»: исходный текст сохранится, количества укажите самостоятельно.")
+                else:
+                    st.info(result.get("reason","Нужен ручной разбор. Для известных позиций переключитесь на ручную форму."))
             else:
                 scope = draft.get("scope") or result["scope"]
                 if result["status"]=="clarify" and not draft.get("scope"):
