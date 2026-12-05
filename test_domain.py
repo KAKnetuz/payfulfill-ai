@@ -1,0 +1,138 @@
+import concurrent.futures
+import sqlite3
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from domain import Store, RuleError, price
+from extraction import extract, resolve, validate
+from payments import fake_fact, normalize
+
+class DomainTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.store=Store(Path(self.temp.name)/"test.db")
+        self.owner=self.store.session()
+        self.oid=self.store.save(self.owner,"studio","Нужно 5 карточек и 2 адаптации",5,2)
+    def tearDown(self):
+        self.temp.cleanup()
+    def view(self):
+        return self.store.view(self.owner,"studio",self.oid)
+    def reserve(self):
+        v=self.view()
+        self.store.approve(self.owner,"studio",self.oid,v["current"],"demo_seller")
+        aid=self.store.reserve(self.owner,"studio",self.oid,v["current"],True)
+        self.store.bind(self.owner,"studio",self.oid,aid,str(uuid.uuid4()))
+        return aid
+    def fact(self,status):
+        v=self.view()
+        return fake_fact(v,v["attempts"][-1],status)
+    def reconcile(self,aid,f):
+        return self.store.reconcile(self.owner,"studio",self.oid,aid,f)
+    def test_clarify_and_totals(self):
+        r=extract("Нужно 5 карточек и 2 адаптации","fake")
+        self.assertEqual(r["status"],"clarify")
+        with self.assertRaises(RuleError): resolve(r)
+        self.assertEqual(price("studio",*resolve(r,"total")),810000)
+        self.assertEqual(price("studio",*resolve(r,"each")),1050000)
+    def test_clear_and_manual(self):
+        self.assertEqual(price("studio",*resolve(extract("3 макета, 2 ресайза на каждый","fake"))),630000)
+        self.assertEqual(extract("Нужен логотип","fake")["status"],"manual")
+        self.assertEqual(extract("3 макета, 2 ресайза","fake")["status"],"clarify")
+    def test_unverified_evidence(self):
+        r={"status":"draft","card":5,"adaptation":0,"scope":"total","evidence":[{"code":"card","quote":"5 карточек"}]}
+        with self.assertRaises(RuleError): validate(r,"4 карточки")
+    def test_model_cannot_invent_scope(self):
+        for scope in ("total","each"):
+            r={"status":"draft","card":5,"adaptation":2,"scope":scope,"evidence":[{"code":"card","quote":"5 карточек"},{"code":"adaptation","quote":"2 адаптации"}]}
+            checked=validate(r,"Нужно 5 карточек и 2 адаптации")
+            self.assertEqual(checked["status"],"clarify")
+            self.assertEqual(checked["scope"],"unspecified")
+    def test_invalid_quantity(self):
+        for x in (True,0,-1,101,1.5,"5"):
+            with self.subTest(x=x),self.assertRaises(RuleError):
+                price("studio",x,0)
+    def test_new_version_requires_approval(self):
+        self.reserve()
+        self.store.save(self.owner,"studio","Нужно 5 карточек и 2 адаптации",5,0,self.oid)
+        v=self.view()
+        self.assertEqual([x["total"] for x in v["versions"]],[810000,750000])
+        self.assertFalse(v["approved"])
+        with self.assertRaises(RuleError):
+            self.store.reserve(self.owner,"studio",self.oid,2,True)
+        with self.assertRaises(sqlite3.IntegrityError),self.store.tx() as c:
+            c.execute("UPDATE versions SET total=1 WHERE order_id=?",(self.oid,))
+    def test_approval_and_client_confirmation(self):
+        with self.assertRaises(RuleError): self.store.approve(self.owner,"studio",self.oid,1,"buyer")
+        with self.assertRaises(RuleError): self.store.reserve(self.owner,"studio",self.oid,1,True)
+        self.store.approve(self.owner,"studio",self.oid,1,"demo_seller")
+        with self.assertRaises(RuleError): self.store.reserve(self.owner,"studio",self.oid,1,False)
+    def test_pending_unknown_block_and_no_brief(self):
+        aid=self.reserve()
+        for state in ("unknown","pending"):
+            self.assertEqual(self.reconcile(aid,self.fact(state)),state)
+            self.assertIsNone(self.view()["brief"])
+            with self.assertRaises(RuleError):
+                self.store.reserve(self.owner,"studio",self.oid,1,True)
+    def test_cancel_then_new_attempt(self):
+        aid=self.reserve()
+        self.assertEqual(self.reconcile(aid,self.fact("canceled")),"canceled")
+        self.assertIsInstance(self.store.reserve(self.owner,"studio",self.oid,1,True),str)
+    def test_one_brief(self):
+        aid=self.reserve()
+        for _ in range(3): self.assertEqual(self.reconcile(aid,self.fact("succeeded")),"succeeded")
+        self.assertIsNotNone(self.view()["brief"])
+        with self.store.tx() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM briefs").fetchone()[0],1)
+    def test_old_version_paid(self):
+        aid=self.reserve()
+        self.store.save(self.owner,"studio","Нужно 5 карточек и 2 адаптации",5,0,self.oid)
+        self.assertEqual(self.reconcile(aid,self.fact("succeeded")),"review")
+        self.assertTrue(self.view()["review"])
+        self.assertIsNone(self.view()["brief"])
+        with self.assertRaises(RuleError):
+            self.store.reserve(self.owner,"studio",self.oid,2,True)
+    def test_tampering(self):
+        for key,value in (("id",str(uuid.uuid4())),("test",False),("kopecks",1),("kopecks",810000.0),("currency","USD"),("reference","wrong"),("mode","live")):
+            with self.subTest(key=key):
+                self.oid=self.store.save(self.owner,"studio","Пять карточек",5,2)
+                aid=self.reserve()
+                f=self.fact("succeeded");f[key]=value
+                self.assertEqual(self.reconcile(aid,f),"review")
+                self.assertIsNone(self.view()["brief"])
+    def test_isolation(self):
+        other=self.store.session()
+        for owner,profile in ((other,"studio"),(self.owner,"agency")):
+            with self.assertRaises(RuleError): self.store.view(owner,profile,self.oid)
+            with self.assertRaises(RuleError): self.store.approve(owner,profile,self.oid,1,"demo_seller")
+    def test_creation_race(self):
+        self.store.approve(self.owner,"studio",self.oid,1,"demo_seller")
+        def attempt(_):
+            try: return self.store.reserve(self.owner,"studio",self.oid,1,True)
+            except RuleError: return None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            result=list(pool.map(attempt,range(8)))
+        self.assertEqual(sum(r is not None for r in result),1)
+    def test_reconciliation_race(self):
+        aid=self.reserve();f=self.fact("succeeded")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(lambda _:self.reconcile(aid,f),range(8))),["succeeded"]*8)
+        with self.store.tx() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM briefs").fetchone()[0],1)
+    def test_rebind_and_duplicate_external(self):
+        aid=self.reserve()
+        with self.assertRaises(RuleError): self.store.bind(self.owner,"studio",self.oid,aid,str(uuid.uuid4()))
+    def test_terminal_status_conflict(self):
+        aid=self.reserve()
+        self.reconcile(aid,self.fact("canceled"))
+        self.assertEqual(self.reconcile(aid,self.fact("succeeded")),"review")
+        self.assertIsNone(self.view()["brief"])
+    def test_normalize_strict_decimal(self):
+        f=normalize({"id":"x","status":"pending","amount":{"value":"8100.00","currency":"RUB"}})
+        self.assertEqual(f["kopecks"],810000)
+        self.assertIsNone(f["test"])
+        for value in ("NaN","Infinity","1.001"):
+            with self.assertRaises(RuleError): normalize({"id":"x","status":"pending","amount":{"value":value,"currency":"RUB"}})
+
+if __name__=="__main__":
+    unittest.main()

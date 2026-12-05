@@ -1,0 +1,12 @@
+{
+  "studio": {
+    "title": "Студия",
+    "card": 150000,
+    "adaptation": 30000
+  },
+  "agency": {
+    "title": "Агентство",
+    "card": 180000,
+    "adaptation": 40000
+  }
+}

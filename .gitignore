@@ -1,0 +1,13 @@
+.secrets/
+.env
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-*
+work/
+
+outputs/
+*.log
+.env.*
+*.sqlite*
