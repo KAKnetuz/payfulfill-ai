@@ -48,6 +48,17 @@ class DomainTests(unittest.TestCase):
             checked=validate(r,"Нужно 5 карточек и 2 адаптации")
             self.assertEqual(checked["status"],"clarify")
             self.assertEqual(checked["scope"],"unspecified")
+    def test_explicit_total_stays_resolved(self):
+        for marker in ("всего", "суммарно", "итого"):
+            with self.subTest(marker=marker):
+                r={"status":"draft","card":4,"adaptation":3,"scope":"total","evidence":[{"code":"card","quote":"4 карточки"},{"code":"adaptation","quote":"3 адаптации"}]}
+                checked=validate(r,f"Нужно 4 карточки и {marker} 3 адаптации")
+                self.assertEqual(checked["status"],"draft")
+                self.assertEqual(resolve(checked),(4,3))
+    def test_conflicting_scope_requires_manual_review(self):
+        r={"status":"draft","card":4,"adaptation":3,"scope":"each","evidence":[{"code":"card","quote":"4 карточки"},{"code":"adaptation","quote":"3 адаптации"}]}
+        checked=validate(r,"4 карточки, 3 адаптации на каждую, всего 3 адаптации")
+        self.assertEqual(checked,{"status":"manual"})
     def test_invalid_quantity(self):
         for x in (True,0,-1,101,1.5,"5"):
             with self.subTest(x=x),self.assertRaises(RuleError):

@@ -18,7 +18,7 @@ def validate(result,text):
     if result["adaptation"]:
         # Validate scope against explicit user words; never infer a quantity here.
         each=bool(re.search(r"на кажд|для кажд|к кажд|каждому",text,re.I))
-        total=bool(re.search(r"\\bвсего\\b|\\bсуммарно\\b|\\bитого\\b|на все карточ|на все макет",text,re.I))
+        total=bool(re.search(r"\bвсего\b|\bсуммарно\b|\bитого\b|на все карточ|на все макет",text,re.I))
         if each and total:
             return {"status":"manual"}
         grounded="each" if each else "total" if total else "unspecified"
