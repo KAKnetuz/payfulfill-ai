@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 import uuid
+from contextlib import closing
 from pathlib import Path
 from domain import Store, RuleError, price
 from extraction import extract, resolve, validate
@@ -29,6 +30,53 @@ class DomainTests(unittest.TestCase):
         return fake_fact(v,v["attempts"][-1],status)
     def reconcile(self,aid,f):
         return self.store.reconcile(self.owner,"studio",self.oid,aid,f)
+    def test_paid_revision_uses_its_own_request_and_preserves_history(self):
+        old = self.view()["source"]
+        self.store.save(self.owner,"studio","New request",3,6,self.oid)
+        self.store.revise_quantities(self.owner,"studio",self.oid,3,7)
+        self.assertEqual(self.view()["source"],"New request")
+        self.assertEqual([v["source"] for v in self.view()["versions"]],
+                         [old,"New request","New request"])
+        aid = self.reserve()
+        self.assertEqual(self.reconcile(aid,self.fact("succeeded")),"succeeded")
+        self.assertIn("New request",self.view()["brief"])
+        self.assertNotIn(old,self.view()["brief"])
+
+    def test_legacy_migration_retains_only_provable_text(self):
+        path = Path(self.temp.name)/"legacy.db"
+        with closing(sqlite3.connect(path)) as c:
+            c.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, created REAL NOT NULL, actions INT NOT NULL DEFAULT 0, last REAL NOT NULL DEFAULT 0);
+                CREATE TABLE orders(id TEXT PRIMARY KEY, owner TEXT NOT NULL, profile TEXT NOT NULL, source TEXT NOT NULL, current INT NOT NULL DEFAULT 0, review INT NOT NULL DEFAULT 0);
+                CREATE TABLE versions(order_id TEXT NOT NULL, n INT NOT NULL, card INT NOT NULL, adaptation INT NOT NULL, total INT NOT NULL, currency TEXT NOT NULL DEFAULT 'RUB', PRIMARY KEY(order_id,n));
+                CREATE TRIGGER immutable_version BEFORE UPDATE ON versions BEGIN SELECT RAISE(ABORT,'immutable version'); END;
+                CREATE TABLE briefs(order_id TEXT PRIMARY KEY,n INT NOT NULL,body TEXT NOT NULL);
+                INSERT INTO sessions(id,created) VALUES('owner',strftime('%s','now'));
+                INSERT INTO orders VALUES('paid','owner','studio','Original only',2,0);
+                INSERT INTO orders VALUES('draft','owner','studio','Original only',2,0);
+                INSERT INTO versions(order_id,n,card,adaptation,total) VALUES
+                    ('paid',1,5,2,810000),('paid',2,3,6,630000),
+                    ('draft',1,5,2,810000),('draft',2,3,6,630000);
+                INSERT INTO briefs VALUES('paid',2,'Legacy brief copied Original only');
+            """)
+        Store(path)  # Migration can also be reopened.
+        store = Store(path)
+        view = store.view("owner","studio","paid")
+        self.assertEqual([v["source"] for v in view["versions"]],["Original only",None])
+        self.assertIsNone(view["source"])
+        self.assertIn("не сохранено",view["brief"])
+        self.assertNotIn("Original only",view["brief"])
+        store.revise_quantities("owner","studio","draft",4,6)
+        self.assertIsNone(store.view("owner","studio","draft")["source"])
+        store.save("owner","studio","Actual new text",4,6,"draft")
+        self.assertEqual([v["source"] for v in store.view("owner","studio","draft")["versions"]],
+                         ["Original only",None,None,"Actual new text"])
+        with closing(sqlite3.connect(path)) as c:
+            self.assertEqual(c.execute("SELECT body FROM briefs WHERE order_id='paid'").fetchone()[0],
+                             "Legacy brief copied Original only")
+            with self.assertRaisesRegex(sqlite3.IntegrityError,"immutable version"):
+                c.execute("UPDATE versions SET source='invented' WHERE order_id='paid' AND n=2")
+
     def test_clarify_and_totals(self):
         r=extract("Нужно 5 карточек и 2 адаптации","fake")
         self.assertEqual(r["status"],"clarify")

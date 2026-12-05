@@ -21,6 +21,20 @@ def price(profile, card, adaptation):
         raise RuleError("Неизвестный прайс.")
     return card * PRICES[profile]["card"] + adaptation * PRICES[profile]["adaptation"]
 
+SOURCE_UNAVAILABLE = "Исходное сообщение этой версии не сохранено."
+
+def _version_source(order, version):
+    # The old schema only stored the initial request. Later text is unknowable.
+    if version["source"] is None and version["n"] == 1:
+        return order["source"]
+    return version["source"]
+
+def _brief(version, source):
+    request = source if source is not None else SOURCE_UNAVAILABLE
+    return (f"Бриф • версия {version['n']}\nКарточки: {version['card']}\n"
+            f"Адаптации: {version['adaptation']}\nСумма: {version['total']//100} RUB\n"
+            f"Исходная заявка: {request}")
+
 class Store:
     def __init__(self, path):
         self.path = str(path)
@@ -28,7 +42,7 @@ class Store:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, created REAL NOT NULL, actions INT NOT NULL DEFAULT 0, last REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, owner TEXT NOT NULL, profile TEXT NOT NULL, source TEXT NOT NULL, current INT NOT NULL DEFAULT 0, review INT NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS versions(order_id TEXT NOT NULL, n INT NOT NULL, card INT NOT NULL, adaptation INT NOT NULL, total INT NOT NULL, currency TEXT NOT NULL DEFAULT 'RUB', PRIMARY KEY(order_id,n));
+            CREATE TABLE IF NOT EXISTS versions(order_id TEXT NOT NULL, n INT NOT NULL, card INT NOT NULL, adaptation INT NOT NULL, total INT NOT NULL, currency TEXT NOT NULL DEFAULT 'RUB', source TEXT, PRIMARY KEY(order_id,n));
             CREATE TRIGGER IF NOT EXISTS immutable_version BEFORE UPDATE ON versions BEGIN SELECT RAISE(ABORT,'immutable version'); END;
             CREATE TABLE IF NOT EXISTS approvals(order_id TEXT NOT NULL,n INT NOT NULL, PRIMARY KEY(order_id,n));
             CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, order_id TEXT NOT NULL,n INT NOT NULL, external TEXT UNIQUE, state TEXT NOT NULL, mode TEXT NOT NULL);
@@ -36,6 +50,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS briefs(order_id TEXT PRIMARY KEY,n INT NOT NULL,body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, status TEXT NOT NULL, at REAL NOT NULL);
             """)
+        with self.tx() as c:
+            columns = {r["name"] for r in c.execute("PRAGMA table_info(versions)")}
+            if "source" not in columns:
+                c.execute("ALTER TABLE versions ADD COLUMN source TEXT")
     @contextmanager
     def tx(self):
         c = sqlite3.connect(self.path, timeout=10)
@@ -85,15 +103,26 @@ class Store:
             raise RuleError("Заказ недоступен.")
         return r
     def save(self,owner,profile,source,card,adaptation,oid=None):
-        total=price(profile,card,adaptation)
         if not isinstance(source,str) or not 1<=len(source)<=2000:
             raise RuleError("Введите от 1 до 2000 символов.")
+        return self._save(owner,profile,source,card,adaptation,oid)
+
+    def revise_quantities(self,owner,profile,oid,card,adaptation):
+        if not oid:
+            raise RuleError("Смета недоступна.")
+        return self._save(owner,profile,None,card,adaptation,oid)
+
+    def _save(self,owner,profile,source,card,adaptation,oid):
+        total=price(profile,card,adaptation)
         with self.tx() as c:
             self._session(c,owner)
             if oid:
                 o=self._order(c,owner,profile,oid)
                 if o["review"] or c.execute("SELECT 1 FROM briefs WHERE order_id=?",(oid,)).fetchone():
                     raise RuleError("Заказ закрыт для правок.")
+                if source is None:
+                    previous = c.execute("SELECT * FROM versions WHERE order_id=? AND n=?",(oid,o["current"])).fetchone()
+                    source = _version_source(o,previous)
                 n=o["current"]+1
             else:
                 if c.execute("SELECT count(*) FROM orders WHERE owner=?",(owner,)).fetchone()[0]>=10:
@@ -101,17 +130,24 @@ class Store:
                 oid=uuid.uuid4().hex
                 c.execute("INSERT INTO orders(id,owner,profile,source) VALUES(?,?,?,?)",(oid,owner,profile,source))
                 n=1
-            c.execute("INSERT INTO versions(order_id,n,card,adaptation,total) VALUES(?,?,?,?,?)",(oid,n,card,adaptation,total))
+            c.execute("INSERT INTO versions(order_id,n,card,adaptation,total,source) VALUES(?,?,?,?,?,?)",(oid,n,card,adaptation,total,source))
             c.execute("UPDATE orders SET current=? WHERE id=?",(n,oid))
         return oid
     def view(self,owner,profile,oid):
         with self.tx() as c:
             o=dict(self._order(c,owner,profile,oid))
             o["versions"]=[dict(r) for r in c.execute("SELECT * FROM versions WHERE order_id=? ORDER BY n",(oid,))]
+            for version in o["versions"]:
+                version["source"] = _version_source(o,version)
+            o["source"] = o["versions"][-1]["source"]
             o["approved"]=bool(c.execute("SELECT 1 FROM approvals WHERE order_id=? AND n=?",(oid,o["current"])).fetchone())
             o["attempts"]=[dict(r) for r in c.execute("SELECT * FROM attempts WHERE order_id=? ORDER BY rowid",(oid,))]
-            b=c.execute("SELECT body FROM briefs WHERE order_id=?",(oid,)).fetchone()
-            o["brief"]=b[0] if b else None
+            b=c.execute("SELECT n,body FROM briefs WHERE order_id=?",(oid,)).fetchone()
+            o["brief"] = None
+            if b:
+                paid_version = next(v for v in o["versions"] if v["n"] == b["n"])
+                # Stored pre-migration briefs may have borrowed the initial request.
+                o["brief"] = _brief(paid_version,None) if paid_version["source"] is None else b["body"]
             return o
     def approve(self,owner,profile,oid,n,role):
         if role!="demo_seller":
@@ -174,7 +210,7 @@ class Store:
                     c.execute("UPDATE orders SET review=1 WHERE id=?",(oid,))
                     state="review"
                 elif not o["review"]:
-                    body=f"Бриф • версия {a['n']}\nКарточки: {v['card']}\nАдаптации: {v['adaptation']}\nСумма: {v['total']//100} RUB\nИсходная заявка: {o['source']}"
+                    body = _brief(v,_version_source(o,v))
                     c.execute("INSERT OR IGNORE INTO briefs VALUES(?,?,?)",(oid,a["n"],body))
             c.execute("INSERT INTO events(status,at) VALUES(?,?)",(state,time.time()))
             return state

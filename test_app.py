@@ -96,6 +96,31 @@ class AppTests(unittest.TestCase):
         self.assertIn("light",str(a.query_params["theme"]))
         self.assertTrue(any("Из сообщения клиента в смету" in m.value for m in a.markdown))
         self.assertEqual(len(a.exception),0)
+    def test_full_recomposition_shows_and_fulfills_new_request(self):
+        a = self.app
+        updated = "3 макета, 2 ресайза на каждый"
+        with patch("domain.Store.touch"):
+            self.parse()
+            self.button("Всего").click().run()
+            self.button("Сохранить смету").click().run()
+            self.button("Ввести полный состав заново").click().run()
+            next(t for t in a.text_area if t.label == "Заявка").set_value(updated).run()
+            self.button("Разобрать заявку").click().run()
+            self.button("Сохранить смету").click().run()
+            self.role("Продавец в демо")
+            self.assertIn(updated,[t.value for t in a.text])
+            self.assertNotIn(SOURCE,[t.value for t in a.text])
+            self.button("Утвердить v2").click().run()
+            self.role("Клиент")
+            self.button("К оплате · 6 300,00 ₽").click().run()
+            self.button("Имитировать оплату").click().run()
+            self.button("Проверить статус").click().run()
+        self.assertFalse(a.exception)
+        briefs = [t.value for t in a.text if "Бриф •" in t.value]
+        self.assertEqual(len(briefs),1)
+        self.assertIn(updated,briefs[0])
+        self.assertNotIn(SOURCE,briefs[0])
+
     def test_late_payment_after_approved_revision(self):
         a=self.app
         with patch("domain.Store.touch"):

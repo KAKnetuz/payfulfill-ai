@@ -3,7 +3,7 @@ import os
 import uuid
 from pathlib import Path
 import streamlit as st
-from domain import Store, RuleError, PRICES, price
+from domain import SOURCE_UNAVAILABLE, Store, RuleError, PRICES, price
 from extraction import extract, resolve
 from payments import ContestMCP, fake_fact, get_confirmation_url, is_allowed_checkout_url
 from ui import apply_theme, brand, intro, money, summary, quote_heading, services
@@ -215,7 +215,7 @@ def render_order(view):
         else:
             summary(profile,v["card"],v["adaptation"],v["total"],include_total=False)
         with st.expander("Исходный текст этой версии" if seller else "Реквизиты для сверки"):
-            st.text(view["source"])
+            st.text(v["source"] if v["source"] is not None else SOURCE_UNAVAILABLE)
             st.caption(f"Версия v{v['n']} · валюта RUB")
         if len(view["versions"])>1:
             prev=view["versions"][-2]
@@ -245,10 +245,10 @@ def render_order(view):
                 adaptations=st.number_input("Адаптации",0,1000,v["adaptation"],step=1,key="edit_adapt_"+oid)
                 if st.button("Сохранить правку",key="edit_save_"+oid):
                     store.touch(owner)
-                    store.save(owner,profile,view["source"],int(cards),int(adaptations),oid)
+                    store.revise_quantities(owner,profile,oid,int(cards),int(adaptations))
                     st.rerun()
             if st.button("Ввести полный состав заново",key="requote_"+oid):
-                st.session_state.open_edit=(profile,oid,view["source"])
+                st.session_state.open_edit=(profile,oid,v["source"] or "")
                 st.rerun()
             if view["approved"] and not active:
                 st.caption("Тестовая оплата: деньги не спишутся.")
