@@ -15,11 +15,19 @@ def quantities(card, adaptation):
         raise RuleError("Допустимо 1–100 карточек и 0–1000 адаптаций.")
     return card, adaptation
 
-def price(profile, card, adaptation):
-    quantities(card, adaptation)
+def unit_rates(profile):
     if profile not in PRICES:
         raise RuleError("Неизвестный прайс.")
-    return card * PRICES[profile]["card"] + adaptation * PRICES[profile]["adaptation"]
+    rates = PRICES[profile]
+    return {"card": rates["card"], "adaptation": rates["adaptation"]}
+
+def version_rates(version):
+    return {"card": version["card_unit"], "adaptation": version["adaptation_unit"]}
+
+def price(profile, card, adaptation):
+    quantities(card, adaptation)
+    rates = unit_rates(profile)
+    return card * rates["card"] + adaptation * rates["adaptation"]
 
 SOURCE_UNAVAILABLE = "Исходное сообщение этой версии не сохранено."
 
@@ -42,7 +50,7 @@ class Store:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, created REAL NOT NULL, actions INT NOT NULL DEFAULT 0, last REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, owner TEXT NOT NULL, profile TEXT NOT NULL, source TEXT NOT NULL, current INT NOT NULL DEFAULT 0, review INT NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS versions(order_id TEXT NOT NULL, n INT NOT NULL, card INT NOT NULL, adaptation INT NOT NULL, total INT NOT NULL, currency TEXT NOT NULL DEFAULT 'RUB', source TEXT, PRIMARY KEY(order_id,n));
+            CREATE TABLE IF NOT EXISTS versions(order_id TEXT NOT NULL, n INT NOT NULL, card INT NOT NULL, adaptation INT NOT NULL, total INT NOT NULL, currency TEXT NOT NULL DEFAULT 'RUB', source TEXT, card_unit INTEGER, adaptation_unit INTEGER, PRIMARY KEY(order_id,n));
             CREATE TRIGGER IF NOT EXISTS immutable_version BEFORE UPDATE ON versions BEGIN SELECT RAISE(ABORT,'immutable version'); END;
             CREATE TABLE IF NOT EXISTS approvals(order_id TEXT NOT NULL,n INT NOT NULL, PRIMARY KEY(order_id,n));
             CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, order_id TEXT NOT NULL,n INT NOT NULL, external TEXT UNIQUE, state TEXT NOT NULL, mode TEXT NOT NULL);
@@ -52,8 +60,10 @@ class Store:
             """)
         with self.tx() as c:
             columns = {r["name"] for r in c.execute("PRAGMA table_info(versions)")}
-            if "source" not in columns:
-                c.execute("ALTER TABLE versions ADD COLUMN source TEXT")
+            # Prices on legacy rows are unknown, even when today's prices match the total.
+            for column, sql_type in (("source", "TEXT"), ("card_unit", "INTEGER"), ("adaptation_unit", "INTEGER")):
+                if column not in columns:
+                    c.execute(f"ALTER TABLE versions ADD COLUMN {column} {sql_type}")
     @contextmanager
     def tx(self):
         c = sqlite3.connect(self.path, timeout=10)
@@ -113,7 +123,9 @@ class Store:
         return self._save(owner,profile,None,card,adaptation,oid)
 
     def _save(self,owner,profile,source,card,adaptation,oid):
-        total=price(profile,card,adaptation)
+        quantities(card,adaptation)
+        rates = unit_rates(profile)
+        total = card * rates["card"] + adaptation * rates["adaptation"]
         with self.tx() as c:
             self._session(c,owner)
             if oid:
@@ -130,7 +142,10 @@ class Store:
                 oid=uuid.uuid4().hex
                 c.execute("INSERT INTO orders(id,owner,profile,source) VALUES(?,?,?,?)",(oid,owner,profile,source))
                 n=1
-            c.execute("INSERT INTO versions(order_id,n,card,adaptation,total,source) VALUES(?,?,?,?,?,?)",(oid,n,card,adaptation,total,source))
+            c.execute(
+                "INSERT INTO versions(order_id,n,card,adaptation,total,source,card_unit,adaptation_unit) VALUES(?,?,?,?,?,?,?,?)",
+                (oid,n,card,adaptation,total,source,rates["card"],rates["adaptation"]),
+            )
             c.execute("UPDATE orders SET current=? WHERE id=?",(n,oid))
         return oid
     def view(self,owner,profile,oid):

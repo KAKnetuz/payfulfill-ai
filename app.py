@@ -3,7 +3,7 @@ import os
 import uuid
 from pathlib import Path
 import streamlit as st
-from domain import SOURCE_UNAVAILABLE, Store, RuleError, PRICES, price
+from domain import SOURCE_UNAVAILABLE, Store, RuleError, PRICES, price, unit_rates, version_rates
 from extraction import extract, resolve
 from payments import ContestMCP, fake_fact, get_confirmation_url, is_allowed_checkout_url
 from ui import apply_theme, brand, intro, money, summary, quote_heading, services
@@ -151,7 +151,7 @@ def editor():
                     st.caption("Позиции перенесены из заявки. Проверьте объём перед отправкой на утверждение.")
                     if result["status"]=="clarify":
                         st.caption("Уточнение: всего." if scope=="total" else "Уточнение: на каждую карточку.")
-                    summary(profile,cards,adaptations,price(profile,cards,adaptations))
+                    summary(unit_rates(profile),cards,adaptations,price(profile,cards,adaptations))
                     st.caption("Позиции подтверждены цитатами модели. Сумма рассчитана по прайсу." if local_live else "Симуляция: локальный разбор без вызова модели. Сумма рассчитана по прайсу.")
                     st.caption("Сохранение не создаёт платёж. Состав можно изменить до согласования.")
                     if st.button("Сохранить смету",type="primary"):
@@ -210,10 +210,16 @@ def render_order(view):
     active=next((a for a in reversed(view["attempts"]) if a["state"]!="canceled"),None)
     with st.container(border=True,key="quote_"+oid):
         quote_heading(view,seller)
+        rates = version_rates(v)
         if seller:
-            st.text(" · ".join(label+" × "+str(count)+" по "+money(PRICES[profile][code]) for label,count,code in (("Дизайн карточки",v["card"],"card"),("Адаптация карточки",v["adaptation"],"adaptation")) if count))
+            lines = []
+            for label, count, code in (("Дизайн карточки",v["card"],"card"),("Адаптация карточки",v["adaptation"],"adaptation")):
+                if count:
+                    unit = "по " + money(rates[code]) if rates[code] is not None else "(цена за единицу не сохранена)"
+                    lines.append(f"{label} × {count} {unit}")
+            st.text(" · ".join(lines))
         else:
-            summary(profile,v["card"],v["adaptation"],v["total"],include_total=False)
+            summary(rates,v["card"],v["adaptation"],v["total"],include_total=False)
         with st.expander("Исходный текст этой версии" if seller else "Реквизиты для сверки"):
             st.text(v["source"] if v["source"] is not None else SOURCE_UNAVAILABLE)
             st.caption(f"Версия v{v['n']} · валюта RUB")

@@ -53,14 +53,13 @@ def intro(role, entry_mode):
 def money(kopecks):
     return f"{kopecks//100:,}".replace(","," ") + f",{kopecks%100:02d} ₽"
 
-def summary(profile, card, adaptation, total, include_total=True):
-    rates = PRICES[profile]
-    exact = card*rates["card"] + adaptation*rates["adaptation"] == total
+def summary(rates, card, adaptation, total, include_total=True):
     rows = []
     for label, count, code in (("Дизайн карточки",card,"card"),("Адаптация карточки",adaptation,"adaptation")):
         if count:
-            amount = money(count*rates[code]) if exact else "По сохранённой смете"
-            unit = money(rates[code]) + " / шт." if exact else "Тариф сохранённой версии"
+            rate = rates[code]
+            amount = money(count*rate) if rate is not None else "По сохранённой смете"
+            unit = money(rate) + " / шт." if rate is not None else "Цена за единицу не сохранена"
             rows.append('<div><dt>' + label + ' × ' + str(count) + '</dt><dd><strong>' + amount + '</strong><small>' + unit + '</small></dd></div>')
     if include_total:
         rows.append('<div class="pf-summary-total"><dt>Итого</dt><dd>' + money(total) + '</dd></div>')
