@@ -282,7 +282,8 @@ def render_order(view):
             st.caption(f"Версия v{v['n']} · валюта RUB")
         if len(view["versions"])>1:
             prev=view["versions"][-2]
-            st.caption(f"Предыдущая v{prev['n']}: {prev['card']} карточек, {prev['adaptation']} адаптаций, {money(prev['total'])}. Новая версия требует утверждения.")
+            approval_hint = "" if view["approved"] or view["review"] else " Новая версия требует утверждения."
+            st.caption(f"Предыдущая v{prev['n']}: {prev['card']} карточек, {prev['adaptation']} адаптаций, {money(prev['total'])}.{approval_hint}")
         if view["review"]:
             st.error("Нужна сверка. Новый платёж заблокирован. Продавцу нужно вручную сверить заказ; автоматического возврата нет.")
             return

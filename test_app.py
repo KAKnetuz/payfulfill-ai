@@ -143,11 +143,16 @@ class AppTests(unittest.TestCase):
             next(n for n in a.number_input if (n.key or "").startswith("edit_adapt_")).set_value(0).run()
             self.button("Сохранить правку").click().run()
             self.assertTrue(self.has_amount("7 500,00 ₽"))
+            approval_hint = "Новая версия требует утверждения."
+            self.assertTrue(any(approval_hint in c.value for c in a.caption))
             self.approve(2)
+            self.assertFalse(any(approval_hint in c.value for c in a.caption))
             self.button("Имитировать оплату").click().run()
             self.button("Проверить статус").click().run()
         self.assertEqual(len(a.exception),0)
         self.assertTrue(any("Нужна сверка" in e.value for e in a.error))
+        self.assertFalse(any(approval_hint in c.value for c in a.caption))
+        self.assertTrue(any("Предыдущая v1:" in c.value for c in a.caption))
         self.assertFalse(any("Бриф •" in t.value for t in a.text))
         self.assertFalse(any(b.label.startswith("К оплате") for b in a.button))
 
