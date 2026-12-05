@@ -123,7 +123,8 @@ h2#moi-smety,h2#rabochiy-ekran-prodavtsa{font-size:20.5px!important;font-weight:
     border-radius:6px!important;
 }
 [data-testid="stRadioOption"] input:focus-visible{outline:none!important}
-[data-testid="stRadioOption"]:has(input:focus-visible)>div>div:first-child{
+[data-testid="stRadioOption"]>div>div:first-child{outline:none!important;box-shadow:none!important}
+[data-testid="stRadioOption"]:has(input:focus-visible):not(:hover){
     outline:2px solid var(--pf-accent)!important;
     outline-offset:3px!important;
 }
