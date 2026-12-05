@@ -28,6 +28,29 @@ class AppTests(unittest.TestCase):
         self.role("Продавец в демо")
         self.button("Утвердить v"+str(n)).click().run()
         self.role("Клиент")
+    def demo_app(self, demo_values):
+        app = AppTest.from_file("app.py", default_timeout=15)
+        app.query_params["demo"] = demo_values
+        return app.run()
+
+    def test_demo_link_prefills_without_creating_quote(self):
+        app = self.demo_app(["1"])
+        field = next(t for t in app.text_area if t.label == "Заявка")
+        self.assertEqual(field.value, SOURCE)
+        self.assertFalse(any(b.label.startswith("К оплате") for b in app.button))
+        self.assertFalse(any(b.label == "Сохранить смету" for b in app.button))
+        field.set_value("Нужны 3 карточки").run()
+        self.assertEqual(next(t for t in app.text_area if t.label == "Заявка").value, "Нужны 3 карточки")
+        next(b for b in app.button if b.label == "Очистить черновик").click().run()
+        self.assertEqual(next(t for t in app.text_area if t.label == "Заявка").value, "")
+        new_session = self.demo_app(["1"])
+        self.assertNotEqual(app.session_state["owner"], new_session.session_state["owner"])
+        self.assertEqual(next(t for t in new_session.text_area if t.label == "Заявка").value, SOURCE)
+
+    def test_regular_start_and_other_demo_values_leave_input_empty(self):
+        for app in (self.app, self.demo_app(["not-a-preset"]), self.demo_app(["1", "1"])):
+            self.assertEqual(next(t for t in app.text_area if t.label == "Заявка").value, "")
+
     def test_entry_to_brief(self):
         a=self.app
         self.assertEqual(len(a.exception),0)

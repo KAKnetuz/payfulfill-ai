@@ -8,6 +8,8 @@ from extraction import extract, resolve
 from payments import ContestMCP, fake_fact, get_confirmation_url, is_allowed_checkout_url
 from ui import apply_theme, brand, intro, money, summary, quote_heading, services
 
+DEMO_SAMPLE = "Нужно 5 карточек и 2 адаптации"
+
 st.set_page_config(page_title="PayFulfill AI", page_icon="◩", layout="centered")
 local_live = os.environ.get("PF_MODE") == "contest_local"
 if local_live and (st.get_option("server.address") != "127.0.0.1" or os.environ.get("PF_CONTEST_OPT_IN") != "1"):
@@ -18,6 +20,10 @@ store = Store(os.environ.get("PF_DB", str(Path(__file__).with_name("contest.db" 
 if "owner" not in st.session_state:
     store.cleanup()
     st.session_state.owner = store.session()
+    # demo-prefill: fill the first editor only in a new guest session.
+    # A URL can select the fixed example, never supply text or change payment mode.
+    if not local_live and st.query_params.get_all("demo") == ["1"]:
+        st.session_state.source_shadow_studio = DEMO_SAMPLE
 owner = st.session_state.owner
 
 def local_mcp():
@@ -117,7 +123,7 @@ def editor():
                 st.session_state.pop("saved_notice_"+profile,None)
                 st.rerun()
         with st.expander("Примеры заявок"):
-            st.button("5 карточек и 2 адаптации",on_click=set_example,args=(profile,"Нужно 5 карточек и 2 адаптации"))
+            st.button("5 карточек и 2 адаптации",on_click=set_example,args=(profile,DEMO_SAMPLE))
             st.button("3 макета, 2 ресайза на каждый",on_click=set_example,args=(profile,"3 макета, 2 ресайза на каждый"))
             st.button("Нужен логотип",on_click=set_example,args=(profile,"Нужен логотип"))
         if draft:
